@@ -22,6 +22,9 @@
         <field name="default_ttl">
           <input name="DEFAULT_TTL" private="no" required="no" type="text" />
         </field>
+        <field name="result_host">
+          <input name="RESULT_HOST" private="no" required="no" type="text" />
+        </field>
       </page>
     </form>
   </metadata>
@@ -38,7 +41,9 @@
       <msg name="api_base_url">API Base URL</msg>
       <msg name="hint_api_base_url">Default: https://api.pawpayments.com</msg>
       <msg name="default_ttl">Invoice TTL (seconds)</msg>
-      <msg name="hint_default_ttl">Default: 3600</msg>
+      <msg name="hint_default_ttl">300 to 86400. Default (empty or 0): 3600</msg>
+      <msg name="result_host">Callback host</msg>
+      <msg name="hint_result_host">BillManager's host name for payment notifications, e.g. billing.example.com. Default: the host of BillManager's own address, else the host the client opened BillManager at</msg>
     </messages>
   </lang>
 
@@ -54,7 +59,9 @@
       <msg name="api_base_url">Базовый URL API</msg>
       <msg name="hint_api_base_url">По умолчанию: https://api.pawpayments.com</msg>
       <msg name="default_ttl">Время жизни инвойса (секунды)</msg>
-      <msg name="hint_default_ttl">По умолчанию: 3600</msg>
+      <msg name="hint_default_ttl">От 300 до 86400. По умолчанию (пусто или 0): 3600</msg>
+      <msg name="result_host">Хост для уведомлений</msg>
+      <msg name="hint_result_host">Имя хоста BillManager для уведомлений о платежах, например billing.example.com. По умолчанию: хост адреса BillManager из его настроек, иначе хост, на котором клиент открыл BillManager</msg>
     </messages>
   </lang>
 </mgrdata>

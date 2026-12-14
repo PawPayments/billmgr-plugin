@@ -15,6 +15,10 @@ if (isset($target['respond'])) {
 }
 $elid = $target['elid'];
 
+// One checkout or webhook per payment at a time (see PawPaymentsLockPayment).
+if (!PawPaymentsLockPayment($elid)) {
+    PawPaymentsRespond(503, "Busy, try again");
+}
 $info = LocalQuery("payment.info", ["elid" => $elid]);
 $action = PawPaymentsResultAction($elid, $rawBody, $signature, PawPaymentsPaymentFacts($info));
 

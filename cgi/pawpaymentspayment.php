@@ -12,23 +12,60 @@ echo "Content-Type: text/html; charset=utf-8\n\n";
 
 $param = CgiInput();
 
-if (empty($param['elid'])) {
-    Error("no elid");
-    die("no elid");
+$elid = (string) ($param['elid'] ?? '');
+if (!PawPaymentsIsElid($elid)) {
+    die("This payment cannot be paid.");
 }
 
-$info = LocalQuery("payment.info", ["elid" => $param["elid"]]);
+// Only the signed-in client the payment belongs to, as BillManager's own
+// payment CGIs require: the session's account (whoami) must own the payment's
+// balance (subaccount). Decided before the payment's lock (a payment stays on
+// its balance), so no one else can hold it up.
+$whoami = $param['auth'] !== '' ? LocalQuery("whoami", [], $param['auth']) : null;
+$account = PawPaymentsSessionAccount($whoami);
+if ($account === null) {
+    Debug("Payment {$elid}: no client session, no invoice created");
+    die("Please sign in to BillManager and pay from your account.");
+}
+$balances = LocalQuery("subaccount", ["elid" => $account]);
+// The decisions live in pawpayments_rules.php: only the client's own payment of
+// ours that still awaits payment gets an invoice, its webhooks posted to a host
+// name. The reason for a refusal goes to the log only.
+$refusal = PawPaymentsCheckoutAccessRefusal(PawPaymentsPaymentFacts(LocalQuery("payment.info", ["elid" => $elid])), $elid, $whoami, $balances);
+
+if ($refusal === null) {
+    // One checkout or webhook per payment at a time (see PawPaymentsLockPayment).
+    if (!PawPaymentsLockPayment($elid)) {
+        die("Busy, please try again.");
+    }
+    // Read again under the lock: the status a webhook may have just changed.
+    $info = LocalQuery("payment.info", ["elid" => $elid]);
+    $facts = PawPaymentsPaymentFacts($info);
+    $refusal = PawPaymentsCheckoutRefusal($facts, $elid) ?? PawPaymentsOwnerRefusal($facts, PawPaymentsSubaccountIds($balances));
+}
+if ($refusal !== null) {
+    Error("Payment {$elid}: {$refusal}; no invoice created");
+    die("This payment cannot be paid.");
+}
+$result = PawPaymentsResultUrl($facts['result_host'], $facts['manager_url'], (string) ($_SERVER['HTTP_HOST'] ?? ''));
+if ($result === null) {
+    Error("Payment {$elid}: no host name for the webhook URL (set the method's callback host)");
+    die("Payment creation failed: no callback host");
+}
+$resultUrl = $result['url'];
+Debug("Payment {$elid}: webhooks to {$resultUrl} (from the {$result['source']})");
 $payment = $info->payment[0];
 
-$elid = (string) $payment->id;
 $amount = (float) $payment->paymethodamount;
 $currency = (string) ($payment->currency[1]->iso ?? 'USD');
 
-$secretKey = (string) $payment->paymethod[1]->SECRET_KEY;
+$secretKey = $facts['secret_key'];
 $baseUrl = (string) ($payment->paymethod[1]->API_BASE_URL ?? '') ?: 'https://api.pawpayments.com';
-$ttl = (int) (($payment->paymethod[1]->DEFAULT_TTL ?? '') ?: 3600);
-
-$resultUrl = 'https://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . '/mancgi/pawpaymentsresult.php';
+$ttlSetting = trim((string) ($payment->paymethod[1]->DEFAULT_TTL ?? ''));
+$ttl = PawPaymentsInvoiceTtl($ttlSetting);
+if ($ttlSetting !== '' && $ttlSetting !== (string) $ttl) {
+    Debug("Payment {$elid}: Invoice TTL setting " . json_encode($ttlSetting) . " used as {$ttl} s (300 to 86400, empty or 0: 3600)");
+}
 
 $client = new \PawPayments\Sdk\PawPaymentsClient($secretKey, $baseUrl);
 

@@ -10,7 +10,10 @@ the on-chain payment confirms.
 ## Features
 
 - **Checkout** — standard BillManager payment flow. The customer clicks *Pay*
-  and is redirected to the PawPayments paywall.
+  and is redirected to the PawPayments paywall. Like BillManager's own payment
+  modules, the payment page opens only for the signed-in client the payment
+  belongs to (the `billmgrses5` session, which `ihttpd` hands to the script
+  when the client comes from the panel); anyone else gets no invoice.
 - **Top-up** — the standard BillManager flow: the client opens *Payments →
   Add funds* and picks the PawPayments method. It is a regular payment
   (checkout), so BillManager keeps the account currency and converts it.
@@ -43,7 +46,7 @@ the on-chain payment confirms.
 
 | Component   | Minimum version |
 | ----------- | --------------- |
-| BillManager | 6.x (tested on 5.437+) |
+| BillManager | 6.x (live-tested on 6.158.5, Ubuntu 24.04) |
 | PHP         | 7.4+ CLI at `/usr/bin/php` with the `curl` and `xml` (SimpleXML) extensions. BillManager 6 does not ship PHP: on Debian/Ubuntu `apt install php-cli php-curl php-xml`, on AlmaLinux `dnf install php-cli php-xml` (curl is built in) |
 | Shell access | `root` on the BillManager host (the install script writes into `/usr/local/mgr5/`) |
 | HTTPS       | Required — PawPayments only delivers webhooks over TLS |
@@ -133,7 +136,8 @@ shows up as **PawPayments** under **Settings → Payment methods**.
    | **Project**          | The BillManager project this method is available in.             |
    | **API Key**          | Your PawPayments API key from the merchant dashboard.            |
    | **API Base URL**     | Leave empty or set to `https://api.pawpayments.com`.              |
-   | **Invoice TTL (s)**  | Lifetime of generated invoices. Default `3600`.                  |
+   | **Invoice TTL (s)**  | Lifetime of generated invoices, 300 to 86400. Empty or 0: `3600`.|
+   | **Callback host**    | BillManager's host name for payment notifications (`billing.example.com`). Default: the host of BillManager's own address (`manager_url`), else the host the client opened BillManager at. |
 
 5. Activate the method.
 

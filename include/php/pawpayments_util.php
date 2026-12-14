@@ -55,17 +55,8 @@ function CgiInput($skip_auth = false) {
 
     $param = [];
     parse_str($input, $param);
-    if (!$skip_auth && (empty($param["auth"]))) {
-        if (!empty($_COOKIE["billmgrses5"])) {
-            $param["auth"] = $_COOKIE["billmgrses5"];
-        } elseif (!empty($_SERVER["HTTP_COOKIE"])) {
-            foreach (explode("; ", $_SERVER["HTTP_COOKIE"]) as $cookie) {
-                $parts = explode("=", $cookie, 2);
-                if (count($parts) === 2 && $parts[0] === "billmgrses5") {
-                    $param["auth"] = explode(":", $parts[1])[0];
-                }
-            }
-        }
+    if (!$skip_auth) {
+        $param["auth"] = PawPaymentsSessionId((string) ($_SERVER["HTTP_COOKIE"] ?? ''), is_string($param["auth"] ?? null) ? $param["auth"] : '');
     }
 
     return $param;
@@ -125,6 +116,52 @@ function PawPaymentsWebhookRequest() {
         PawPaymentsRespond(400, "Not a PawPayments webhook");
     }
     return [$rawBody, $signature];
+}
+
+const PAWPAYMENTS_LOCK_DIR = '/usr/local/mgr5/var/pmpawpayments-locks';
+const PAWPAYMENTS_LOCK_BUCKETS = 256;
+const PAWPAYMENTS_LOCK_WAIT_SECONDS = 20;
+
+/**
+ * Takes an exclusive lock on payment $elid, held until the script ends (the
+ * handle is kept in a static); false if it could not be taken in
+ * PAWPAYMENTS_LOCK_WAIT_SECONDS. The checkout (status check -> invoice ->
+ * payment.setinpay) and the webhook (status check -> payment.setpaid) of one
+ * payment take it, so neither acts on a status the other is about to change:
+ * a checkout must not put a payment the webhook has just credited back in
+ * progress. The lock files live in a root-only directory (not /tmp, where
+ * another local user could plant a symlink or hold the lock), one of
+ * PAWPAYMENTS_LOCK_BUCKETS per elid hash (bounded, whatever elids callers
+ * send; two payments sharing one only wait for each other), opened
+ * close-on-exec so no child process keeps it.
+ */
+function PawPaymentsLockPayment(string $elid): bool {
+    static $locks = [];
+    if (!PawPaymentsIsElid($elid)) {
+        return false;
+    }
+    if (!is_dir(PAWPAYMENTS_LOCK_DIR) && !@mkdir(PAWPAYMENTS_LOCK_DIR, 0700, true) && !is_dir(PAWPAYMENTS_LOCK_DIR)) {
+        Error("Payment {$elid}: cannot create " . PAWPAYMENTS_LOCK_DIR);
+        return false;
+    }
+    $path = PAWPAYMENTS_LOCK_DIR . '/payment-' . (crc32($elid) % PAWPAYMENTS_LOCK_BUCKETS) . '.lock';
+    $previous = umask(0077);
+    $handle = @fopen($path, 'ce');
+    umask($previous);
+    if ($handle === false || is_link($path)) {
+        Error("Payment {$elid}: cannot open its lock file");
+        return false;
+    }
+    $deadline = microtime(true) + PAWPAYMENTS_LOCK_WAIT_SECONDS;
+    while (!flock($handle, LOCK_EX | LOCK_NB)) {
+        if (microtime(true) >= $deadline) {
+            Error("Payment {$elid}: its lock is still held after " . PAWPAYMENTS_LOCK_WAIT_SECONDS . " s");
+            return false;
+        }
+        usleep(100000);
+    }
+    $locks[$elid] = $handle;
+    return true;
 }
 
 /** Writes the `logs` of a pawpayments_rules.php decision to the module log. */

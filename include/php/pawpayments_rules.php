@@ -21,6 +21,15 @@ require_once __DIR__ . '/vendor/pawpayments/sdk/src/Webhook.php';
 const PAWPAYMENTS_PAYABLE_STATUSES = ['1', '2', '8'];
 const PAWPAYMENTS_CREDITED_STATUS = '4';
 
+/**
+ * Whether $elid names a payment the canonical way: digits, no leading zero.
+ * "0123" would be another lock (and log line) for the payment 123 is.
+ */
+function PawPaymentsIsElid(string $elid): bool
+{
+    return preg_match('/\A[1-9][0-9]{0,18}\z/', $elid) === 1;
+}
+
 /** A decision that moves no money. */
 function PawPaymentsDecision(int $code, string $text, array $logs = []): array
 {
@@ -49,7 +58,7 @@ function PawPaymentsResultTarget(string $rawBody): array
         return PawPaymentsDecision(200, 'OK');
     }
     $elid = (string) ($unverified['extra'] ?? '');
-    if (!ctype_digit($elid)) {
+    if (!PawPaymentsIsElid($elid)) {
         return PawPaymentsDecision(400, 'Missing payment id');
     }
     return ['elid' => $elid];
@@ -72,13 +81,207 @@ function PawPaymentsPaymentFacts($info): ?array
     $paymethod = $payment->paymethod[1];
 
     return [
+        'id' => (string) $payment->id,
+        'subaccount' => (string) $payment->subaccount,
         'module' => (string) ($paymethod->module ?? ''),
         'secret_key' => (string) ($paymethod->SECRET_KEY ?? ''),
         'status' => (string) $payment->status,
         'externalid' => (string) $payment->externalid,
         'currency' => (string) ($payment->currency[1]->iso ?? ''),
         'amount' => (string) $payment->paymethodamount,
+        'result_host' => trim((string) ($paymethod->RESULT_HOST ?? '')),
+        'manager_url' => trim((string) ($payment->manager_url ?? '')),
     ];
+}
+
+/**
+ * Why payment $elid may not get a PawPayments invoice (pawpaymentspayment.php),
+ * or null; whose payment it is, PawPaymentsOwnerRefusal() decides. Only a
+ * payment of ours that still awaits payment: never one already credited,
+ * which payment.setinpay must not put back in progress (a second paid invoice
+ * would then credit it again).
+ *
+ * @param array|null $payment PawPaymentsPaymentFacts() of that payment
+ */
+function PawPaymentsCheckoutRefusal(?array $payment, string $elid = ''): ?string
+{
+    if ($payment === null || ($elid !== '' && $payment['id'] !== $elid)) {
+        return 'payment not found';
+    }
+    if ($payment['module'] !== __MODULE__) {
+        return 'not a ' . __MODULE__ . ' payment';
+    }
+    if ($payment['secret_key'] === '') {
+        return 'the payment method has no API key';
+    }
+    if (!in_array($payment['status'], PAWPAYMENTS_PAYABLE_STATUSES, true)) {
+        return "status {$payment['status']} no longer awaits payment";
+    }
+    return null;
+}
+
+/**
+ * The BillManager session of the browser that opened the checkout: the
+ * billmgrses5 cookie (the part before a ':'), else the `auth` parameter, as
+ * BillManager's own payment CGIs read it; '' when neither is a session id.
+ * The cookie comes first: it is what the browser signed in with, while the
+ * parameter is whatever the link that opened the page says.
+ */
+function PawPaymentsSessionId(string $cookieHeader, string $authParam): string
+{
+    $session = '';
+    foreach (explode(';', $cookieHeader) as $cookie) {
+        $parts = explode('=', trim($cookie), 2);
+        if (count($parts) === 2 && $parts[0] === 'billmgrses5') {
+            $session = explode(':', $parts[1])[0];
+            break;
+        }
+    }
+    if ($session === '') {
+        $session = $authParam;
+    }
+    // mgrctl answers whoami for a session it does not know as root (see
+    // PawPaymentsSessionAccount); a value that cannot be a session id never
+    // reaches it.
+    return preg_match('/\A[0-9A-Za-z]{8,128}\z/', $session) === 1 ? $session : '';
+}
+
+/**
+ * The client account whoami names when run with the caller's session
+ * (mgrctl whoami auth=...), or null. mgrctl answers an unknown or expired
+ * session as root, with no account, so only a client user (level 16) with
+ * an account counts.
+ *
+ * @param SimpleXMLElement|null|false $whoami
+ */
+function PawPaymentsSessionAccount($whoami): ?string
+{
+    $user = $whoami ? $whoami->user[0] : null;
+    if (!$user || (string) $user['level'] !== '16') {
+        return null;
+    }
+    $account = (string) $user['account'];
+    return preg_match('/\A[1-9][0-9]*\z/', $account) === 1 ? $account : null;
+}
+
+/**
+ * The ids in a `subaccount elid=<account>` list: the balances (one per
+ * project) of that client account.
+ *
+ * @param SimpleXMLElement|null|false $list
+ * @return string[]
+ */
+function PawPaymentsSubaccountIds($list): array
+{
+    $ids = [];
+    foreach (($list ? $list->xpath('/doc/elem/id') : false) ?: [] as $id) {
+        $ids[] = (string) $id;
+    }
+    return $ids;
+}
+
+/**
+ * Why the signed-in client may not pay payment $payment, or null: only a
+ * payment on one of the client's own balances, as BillManager's own payment
+ * CGIs require (the payment's subaccount belongs to the session's account).
+ *
+ * @param array $payment PawPaymentsPaymentFacts() of that payment
+ * @param string[] $subaccounts PawPaymentsSubaccountIds() of the session's account
+ */
+function PawPaymentsOwnerRefusal(array $payment, array $subaccounts): ?string
+{
+    if ($payment['subaccount'] === '' || !in_array($payment['subaccount'], $subaccounts, true)) {
+        return "payment of another client (subaccount {$payment['subaccount']})";
+    }
+    return null;
+}
+
+/**
+ * Why the caller of the checkout may not pay payment $elid, or null: the
+ * whole access decision, from what mgrctl answered. $whoami is whoami run
+ * with the caller's session (null when there was none), $subaccountList the
+ * `subaccount elid=<account>` list of the account whoami named. Only a client
+ * session, only a list of that very account, only a payment on one of its
+ * balances.
+ *
+ * @param array|null $payment PawPaymentsPaymentFacts() of payment $elid
+ * @param SimpleXMLElement|null|false $whoami
+ * @param SimpleXMLElement|null|false $subaccountList
+ */
+function PawPaymentsCheckoutAccessRefusal(?array $payment, string $elid, $whoami, $subaccountList): ?string
+{
+    $account = PawPaymentsSessionAccount($whoami);
+    if ($account === null) {
+        return 'no client session';
+    }
+    if ($payment === null || $payment['id'] !== $elid) {
+        return 'payment not found';
+    }
+    if (!$subaccountList || (string) ($subaccountList->tparams->elid ?? '') !== $account) {
+        return "no balance list of account {$account}";
+    }
+    return PawPaymentsOwnerRefusal($payment, PawPaymentsSubaccountIds($subaccountList));
+}
+
+const PAWPAYMENTS_DEFAULT_TTL = 3600;
+// The API accepts an invoice lifetime of 5 minutes to 24 hours.
+const PAWPAYMENTS_MIN_TTL = 300;
+const PAWPAYMENTS_MAX_TTL = 86400;
+
+/**
+ * The invoice lifetime for the method's DEFAULT_TTL setting: 3600 s when it is
+ * empty or 0 (an empty setting is an empty SimpleXML element, which is truthy,
+ * so it must be read as a string) or not a number, else the setting within
+ * the API's bounds.
+ */
+function PawPaymentsInvoiceTtl(string $setting): int
+{
+    $setting = trim($setting);
+    if (preg_match('/\A[0-9]{1,9}\z/', $setting) !== 1 || (int) $setting === 0) {
+        return PAWPAYMENTS_DEFAULT_TTL;
+    }
+    return max(PAWPAYMENTS_MIN_TTL, min(PAWPAYMENTS_MAX_TTL, (int) $setting));
+}
+
+/**
+ * Where PawPayments posts a checkout's webhooks: ['url' => ..., 'source' => ...]
+ * from the first of the method's RESULT_HOST, the host of BillManager's own
+ * address (payment.info manager_url) when it is a public DNS name (the
+ * documented default https://localhost:1500/billmgr, an IP or a bare internal
+ * name is not where the gateway can reach /mancgi/), the host the client
+ * reached BillManager at (the Host header, which the caller controls). Each
+ * may be a bare host[:port] or a URL and must be a plain host name; null when
+ * the chosen one is not.
+ */
+function PawPaymentsResultUrl(string $configuredHost, string $managerUrl, string $requestHost): ?array
+{
+    $candidates = ['callback host' => $configuredHost, 'manager_url' => $managerUrl, 'Host header' => $requestHost];
+    foreach ($candidates as $source => $candidate) {
+        if ($candidate === '') {
+            continue;
+        }
+        if (strpos($candidate, '://') !== false) {
+            $parts = parse_url($candidate);
+            $candidate = ($parts['host'] ?? '') . (isset($parts['port']) ? ':' . $parts['port'] : '');
+        }
+        $plain = preg_match('/\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?\z/i', $candidate) === 1;
+        if ($source === 'manager_url' && !($plain && PawPaymentsIsPublicName($candidate))) {
+            continue;
+        }
+        if (!$plain) {
+            return null;
+        }
+        return ['url' => 'https://' . strtolower($candidate) . '/mancgi/pawpaymentsresult.php', 'source' => $source];
+    }
+    return null;
+}
+
+/** A dotted DNS name (with an optional port) that is neither localhost nor an IP literal. */
+function PawPaymentsIsPublicName(string $hostPort): bool
+{
+    $host = strtolower(preg_replace('/:[0-9]+\z/', '', $hostPort));
+    return strpos($host, '.') !== false && !preg_match('/\A[0-9.]+\z/', $host)
+        && $host !== 'localhost' && substr($host, -10) !== '.localhost' && substr($host, -6) !== '.local';
 }
 
 /**
@@ -88,7 +291,7 @@ function PawPaymentsPaymentFacts($info): ?array
  */
 function PawPaymentsResultAction(string $elid, string $rawBody, string $signature, ?array $payment): array
 {
-    if ($payment === null) {
+    if ($payment === null || $payment['id'] !== $elid) {
         return PawPaymentsDecision(404, 'Payment not found', [['error', "Payment not found for elid={$elid}"]]);
     }
     // A payment of another module has no key of ours to verify with.

@@ -15,6 +15,7 @@ class ResultTest extends TestCase
     private function payment(array $over = []): array
     {
         return $over + [
+            'id' => '123',
             'module' => 'pmpawpayments',
             'secret_key' => self::KEY,
             'status' => '1',
@@ -90,14 +91,15 @@ class ResultTest extends TestCase
     {
         $info = simplexml_load_string(
             '<doc><payment>'
-            . '<id>123</id><status>2</status><externalid>po1</externalid><paymethodamount>25.00</paymethodamount>'
+            . '<id>123</id><subaccount>9</subaccount><status>2</status><externalid>po1</externalid><paymethodamount>25.00</paymethodamount>'
             . '<currency>3</currency><currency><iso>EUR</iso></currency>'
             . '<paymethod>7</paymethod><paymethod><module>pmpawpayments</module><SECRET_KEY>k7</SECRET_KEY></paymethod>'
             . '</payment></doc>'
         );
 
         $this->assertSame(
-            ['module' => 'pmpawpayments', 'secret_key' => 'k7', 'status' => '2', 'externalid' => 'po1', 'currency' => 'EUR', 'amount' => '25.00'],
+            ['id' => '123', 'subaccount' => '9', 'module' => 'pmpawpayments', 'secret_key' => 'k7', 'status' => '2', 'externalid' => 'po1', 'currency' => 'EUR', 'amount' => '25.00',
+             'result_host' => '', 'manager_url' => ''],
             PawPaymentsPaymentFacts($info)
         );
     }
@@ -295,5 +297,15 @@ class ResultTest extends TestCase
             return $log[0] === 'error';
         });
         $this->assertSame([], $errors);
+    }
+
+    public function testAWebhookIsOnlyForThePaymentItNames(): void
+    {
+        // payment.info answered for another id than the webhook's extra (e.g. "0123" read as 123)
+        $action = $this->act(['status' => 'success', 'initial_fiat_amount' => 25, 'fiat_currency' => 'USD'],
+            $this->payment(['id' => '124']));
+        $this->assertSame([404, 'Payment not found'], $action['respond']);
+        $this->assertArrayNotHasKey('setpaid', $action);
+        $this->assertSame([400, 'Missing payment id'], PawPaymentsResultTarget(json_encode(['extra' => '0123']))['respond']);
     }
 }
