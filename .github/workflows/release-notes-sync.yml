@@ -1,0 +1,32 @@
+name: Release notes
+
+# Rewrites the text of every published release from its notes in the changelog (see .github/release-notes.sh),
+# so a fix to the changelog reaches releases that are already out. A version without a release yet is skipped:
+# release.yml creates it. Canonical copy: ci/plugin-github/ in the plugins monorepo.
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md, '*/readme.txt', .github/release-notes.sh]
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release notes from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for version in $(sh .github/release-notes.sh --versions); do
+            if ! gh release view "v$version" >/dev/null 2>&1; then
+              echo "v$version: no release yet"
+              continue
+            fi
+            sh .github/release-notes.sh "$version" > release-notes.md
+            gh release edit "v$version" --title "v$version" --notes-file release-notes.md
+            echo "v$version: notes updated"
+          done
