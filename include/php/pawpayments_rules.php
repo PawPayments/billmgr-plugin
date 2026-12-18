@@ -13,7 +13,8 @@
  * plus, when money moves, 'setpaid' (payment.setpaid params).
  */
 
-require_once __DIR__ . '/vendor/pawpayments/sdk/src/Webhook.php';
+// The bundled PawPayments PHP SDK, for every module script.
+require_once __DIR__ . '/vendor/pawpayments/sdk/src/autoload.php';
 
 // BillManager payment statuses that still await payment: 1 = new, 2 = payment in
 // progress, 8 = initiated (where BillManager 6 leaves a payment the client has
@@ -39,13 +40,15 @@ function PawPaymentsDecision(int $code, string $text, array $logs = []): array
 /** Whether a request can be a PawPayments webhook at all, before any mgrctl call. */
 function PawPaymentsLooksLikeWebhook(string $rawBody, string $signature): bool
 {
-    return $rawBody !== '' && preg_match('/\A[0-9a-f]{64}\z/i', $signature) === 1;
+    return $rawBody !== '' && \PawPayments\Sdk\Webhook::hasSignatureFormat($signature);
 }
 
 /**
- * The BillManager payment a checkout webhook is about: ['elid' => ...], or a
- * decision to answer with. Reads the still unverified body, only to find the
- * payment whose own method holds the key to verify it with.
+ * The BillManager payment a checkout webhook is about: ['elid' => ...], or
+ * ['permanent_address' => true] for a permanent-address deposit (see
+ * PawPaymentsPermanentAddressAction), or a decision to answer with. Reads the
+ * still unverified body, only to find the payment whose own method holds the
+ * key to verify it with.
  */
 function PawPaymentsResultTarget(string $rawBody): array
 {
@@ -53,9 +56,8 @@ function PawPaymentsResultTarget(string $rawBody): array
     if (!is_array($unverified)) {
         return PawPaymentsDecision(400, 'Invalid JSON');
     }
-    if (!empty($unverified['permanent_address_id'])) {
-        // Not bound to a BillManager payment; acknowledged without any action.
-        return PawPaymentsDecision(200, 'OK');
+    if (\PawPayments\Sdk\Webhook::isPermanentAddressDeposit($unverified)) {
+        return ['permanent_address' => true];
     }
     $elid = (string) ($unverified['extra'] ?? '');
     if (!PawPaymentsIsElid($elid)) {
@@ -223,26 +225,6 @@ function PawPaymentsCheckoutAccessRefusal(?array $payment, string $elid, $whoami
     return PawPaymentsOwnerRefusal($payment, PawPaymentsSubaccountIds($subaccountList));
 }
 
-const PAWPAYMENTS_DEFAULT_TTL = 3600;
-// The API accepts an invoice lifetime of 5 minutes to 24 hours.
-const PAWPAYMENTS_MIN_TTL = 300;
-const PAWPAYMENTS_MAX_TTL = 86400;
-
-/**
- * The invoice lifetime for the method's DEFAULT_TTL setting: 3600 s when it is
- * empty or 0 (an empty setting is an empty SimpleXML element, which is truthy,
- * so it must be read as a string) or not a number, else the setting within
- * the API's bounds.
- */
-function PawPaymentsInvoiceTtl(string $setting): int
-{
-    $setting = trim($setting);
-    if (preg_match('/\A[0-9]{1,9}\z/', $setting) !== 1 || (int) $setting === 0) {
-        return PAWPAYMENTS_DEFAULT_TTL;
-    }
-    return max(PAWPAYMENTS_MIN_TTL, min(PAWPAYMENTS_MAX_TTL, (int) $setting));
-}
-
 /**
  * Where PawPayments posts a checkout's webhooks: ['url' => ..., 'source' => ...]
  * from the first of the method's RESULT_HOST, the host of BillManager's own
@@ -303,11 +285,12 @@ function PawPaymentsResultAction(string $elid, string $rawBody, string $signatur
     if ($payment['secret_key'] === '') {
         return PawPaymentsDecision(503, 'Gateway not configured', [['error', 'PawPayments payment method has no API key configured']]);
     }
-    if (!\PawPayments\Sdk\Webhook::verifyRawBody($rawBody, $signature, $payment['secret_key'])) {
-        return PawPaymentsDecision(401, 'Invalid signature', [['error', "Invalid X-Paw-Signature in result callback for payment {$elid}"]]);
+    $verified = PawPaymentsVerifiedWebhook($rawBody, $signature, $payment['secret_key'], "result callback for payment {$elid}");
+    if (isset($verified['respond'])) {
+        return $verified;
     }
 
-    $payload = \PawPayments\Sdk\Webhook::parsePayload($rawBody);
+    $payload = $verified['payload'];
     $orderId = (string) ($payload['order_id'] ?? '');
     $status = (string) ($payload['status'] ?? '');
     if ($orderId === '') {
@@ -316,37 +299,37 @@ function PawPaymentsResultAction(string $elid, string $rawBody, string $signatur
 
     $logs = [['debug', "Result callback: elid={$elid} order_id={$orderId} status={$status}"]];
 
-    switch ($status) {
-        case 'success':
-        case 'paid_over':
-            if ($payment['status'] === PAWPAYMENTS_CREDITED_STATUS && $payment['externalid'] === $orderId) {
-                $logs[] = ['debug', "Payment {$elid} is already credited for order_id={$orderId}, skipping"];
-                return PawPaymentsDecision(200, 'Already processed', $logs);
-            }
-            // Money arrived for a payment that can no longer be paid: credited
-            // through another invoice (the client opened the payment page twice
-            // and paid both), cancelled, refunded... Only a person can sort it out.
-            if (!in_array($payment['status'], PAWPAYMENTS_PAYABLE_STATUSES, true)) {
-                $logs[] = ['error', "Payment {$elid} (status {$payment['status']}, externalid {$payment['externalid']}) no longer awaits payment,"
-                    . " but invoice {$orderId} was paid: " . ($payload['fiat_amount'] ?? '?') . ' ' . ($payload['fiat_currency'] ?? '?')
-                    . '; credit it manually'];
-                return PawPaymentsDecision(200, 'Payment no longer awaits payment', $logs);
-            }
-            // The invoice was issued for paymethodamount in the payment's
-            // currency (pawpaymentspayment.php); a webhook for another amount or
-            // currency does not pay this payment.
-            if (!\PawPayments\Sdk\Webhook::coversAmount($payload, $payment['currency'], $payment['amount'])) {
-                $logs[] = ['error', "Payment {$elid}: " . ($payload['fiat_amount'] ?? '?') . ' ' . ($payload['fiat_currency'] ?? '?')
-                    . " received does not cover {$payment['amount']} {$payment['currency']} (order_id={$orderId}); not marking paid"];
-                return PawPaymentsDecision(409, 'Amount or currency does not match the payment', $logs);
-            }
-            $logs[] = ['debug', "Payment {$elid} marked as paid (order_id={$orderId})"];
-            return [
-                'respond' => [200, 'OK'],
-                'setpaid' => ['elid' => $elid, 'externalid' => $orderId, 'info' => $payload['payment_url'] ?? $orderId],
-                'logs' => $logs,
-            ];
+    if (in_array($status, \PawPayments\Sdk\Webhook::PAID_STATUSES, true)) {
+        if ($payment['status'] === PAWPAYMENTS_CREDITED_STATUS && $payment['externalid'] === $orderId) {
+            $logs[] = ['debug', "Payment {$elid} is already credited for order_id={$orderId}, skipping"];
+            return PawPaymentsDecision(200, 'Already processed', $logs);
+        }
+        // Money arrived for a payment that can no longer be paid: credited
+        // through another invoice (the client opened the payment page twice
+        // and paid both), cancelled, refunded... Only a person can sort it out.
+        if (!in_array($payment['status'], PAWPAYMENTS_PAYABLE_STATUSES, true)) {
+            $logs[] = ['error', "Payment {$elid} (status {$payment['status']}, externalid {$payment['externalid']}) no longer awaits payment,"
+                . " but invoice {$orderId} was paid: " . ($payload['fiat_amount'] ?? '?') . ' ' . ($payload['fiat_currency'] ?? '?')
+                . '; credit it manually'];
+            return PawPaymentsDecision(200, 'Payment no longer awaits payment', $logs);
+        }
+        // The invoice was issued for paymethodamount in the payment's
+        // currency (pawpaymentspayment.php); a webhook for another amount or
+        // currency does not pay this payment.
+        if (!\PawPayments\Sdk\Webhook::coversAmount($payload, $payment['currency'], $payment['amount'])) {
+            $logs[] = ['error', "Payment {$elid}: " . ($payload['fiat_amount'] ?? '?') . ' ' . ($payload['fiat_currency'] ?? '?')
+                . " received does not cover {$payment['amount']} {$payment['currency']} (order_id={$orderId}); not marking paid"];
+            return PawPaymentsDecision(409, 'Amount or currency does not match the payment', $logs);
+        }
+        $logs[] = ['debug', "Payment {$elid} marked as paid (order_id={$orderId})"];
+        return [
+            'respond' => [200, 'OK'],
+            'setpaid' => ['elid' => $elid, 'externalid' => $orderId, 'info' => $payload['payment_url'] ?? $orderId],
+            'logs' => $logs,
+        ];
+    }
 
+    switch ($status) {
         case 'partially_paid':
             $logs[] = ['debug', "Payment {$elid} partially paid, no action"];
             break;
@@ -354,7 +337,7 @@ function PawPaymentsResultAction(string $elid, string $rawBody, string $signatur
         case 'cancelled':
             // An expired invoice the client paid in part: the merchant keeps the
             // partial, but a BillManager payment can only be paid in full.
-            if ((float) ($payload['fiat_amount'] ?? 0) > 0) {
+            if (\PawPayments\Sdk\Webhook::keptPartialAmount($payload) !== null) {
                 $logs[] = ['error', "Payment {$elid}: invoice {$orderId} expired after a partial payment of "
                     . $payload['fiat_amount'] . ' ' . ($payload['fiat_currency'] ?? '') . '; credit it manually'];
                 break;
@@ -375,6 +358,63 @@ function PawPaymentsResultAction(string $elid, string $rawBody, string $signatur
 }
 
 /**
+ * Webhook::verifyRequest() with a method's non-empty $key, as a decision:
+ * ['payload' => ...] for a webhook signed with it, else the refusal to answer
+ * (400 for an empty body or one that is not a JSON object, 401 for a missing
+ * or wrong signature), logged for $callback.
+ */
+function PawPaymentsVerifiedWebhook(string $rawBody, string $signature, string $key, string $callback): array
+{
+    try {
+        return ['payload' => \PawPayments\Sdk\Webhook::verifyRequest($rawBody, $signature, $key)];
+    } catch (\PawPayments\Sdk\Exception\WebhookVerificationException $e) {
+        return PawPaymentsDecision($e->getHttpStatus(), $e->getMessage(), [['error', "Refused {$callback}: {$e->getMessage()}"]]);
+    }
+}
+
+/**
+ * A webhook no payment names the method of, verified with the key of
+ * whichever of $methods signed it, which is the method it belongs to:
+ * ['payload' => ..., 'method' => ...], or the decision to answer with (503
+ * when no method has a key, 401 when no method's key verifies it, see
+ * PawPaymentsVerifiedWebhook()).
+ *
+ * @param array $methods PawPaymentsMethods(): [['id', 'secret_key'], ...]
+ */
+function PawPaymentsVerifiedByAnyMethod(string $rawBody, string $signature, array $methods, string $callback): array
+{
+    $anyKey = false;
+    foreach ($methods as $method) {
+        // An empty key would "verify" a signature anyone can compute.
+        if ($method['secret_key'] === '') {
+            continue;
+        }
+        $anyKey = true;
+        if (\PawPayments\Sdk\Webhook::verifyRawBody($rawBody, $signature, $method['secret_key'])) {
+            $verified = PawPaymentsVerifiedWebhook($rawBody, $signature, $method['secret_key'], $callback);
+            return isset($verified['respond']) ? $verified : $verified + ['method' => $method];
+        }
+    }
+    if (!$anyKey) {
+        return PawPaymentsDecision(503, 'Gateway not configured', [['error', 'PawPayments payment method has no API key configured']]);
+    }
+    return PawPaymentsDecision(401, 'Invalid signature', [['error', "Refused {$callback}: no method's key verifies its X-Paw-Signature"]]);
+}
+
+/**
+ * What the checkout webhook does with a permanent-address deposit: it is not
+ * bound to a BillManager payment, so it is acknowledged without any action,
+ * once the key of one of $methods verifies it (no payment names the key).
+ *
+ * @param array $methods PawPaymentsMethods(): [['id', 'secret_key'], ...]
+ */
+function PawPaymentsPermanentAddressAction(string $rawBody, string $signature, array $methods): array
+{
+    $verified = PawPaymentsVerifiedByAnyMethod($rawBody, $signature, $methods, 'result callback (permanent address)');
+    return isset($verified['respond']) ? $verified : PawPaymentsDecision(200, 'OK');
+}
+
+/**
  * What the legacy top-up webhook does (invoices issued by the top-up page
  * removed in 2.1.1). It never credits on its own. On BillManager 6 that page
  * could not issue an invoice at all (whoami carries the ids as attributes, the
@@ -389,33 +429,19 @@ function PawPaymentsResultAction(string $elid, string $rawBody, string $signatur
  */
 function PawPaymentsTopupAction(string $rawBody, string $signature, array $methods): array
 {
-    $unverified = json_decode($rawBody, true);
-    if (is_array($unverified) && !empty($unverified['permanent_address_id'])) {
+    $verified = PawPaymentsVerifiedByAnyMethod($rawBody, $signature, $methods, 'topup result callback');
+    if (isset($verified['respond'])) {
+        return $verified;
+    }
+    $payload = $verified['payload'];
+    $method = $verified['method'];
+    if (\PawPayments\Sdk\Webhook::isPermanentAddressDeposit($payload)) {
+        // Not bound to a BillManager payment; acknowledged without any action.
         return PawPaymentsDecision(200, 'OK');
     }
 
-    $method = null;
-    $anyKey = false;
-    foreach ($methods as $candidate) {
-        if ($candidate['secret_key'] === '') {
-            continue;
-        }
-        $anyKey = true;
-        if (\PawPayments\Sdk\Webhook::verifyRawBody($rawBody, $signature, $candidate['secret_key'])) {
-            $method = $candidate;
-            break;
-        }
-    }
-    if (!$anyKey) {
-        return PawPaymentsDecision(503, 'Gateway not configured', [['error', 'PawPayments payment method has no API key configured']]);
-    }
-    if ($method === null) {
-        return PawPaymentsDecision(401, 'Invalid signature', [['error', 'Invalid X-Paw-Signature in topup result callback']]);
-    }
-
-    $payload = \PawPayments\Sdk\Webhook::parsePayload($rawBody);
     $status = (string) ($payload['status'] ?? '');
-    if ($status !== 'success' && $status !== 'paid_over') {
+    if (!in_array($status, \PawPayments\Sdk\Webhook::PAID_STATUSES, true)) {
         return PawPaymentsDecision(200, 'OK', [['debug', "Topup result: status={$status}, no action"]]);
     }
 

@@ -6,17 +6,20 @@ use PawPayments\Sdk\Exception\PawPaymentsApiException;
 
 class PawPaymentsClient
 {
+    /** The PawPayments API; also what an empty $baseUrl (an unset setting) means. */
+    public const DEFAULT_BASE_URL = 'https://api.pawpayments.com';
+
     private string $apiKey;
     private string $baseUrl;
     private int $timeout;
 
     public function __construct(
         string $apiKey,
-        string $baseUrl = 'https://api.pawpayments.com',
+        string $baseUrl = self::DEFAULT_BASE_URL,
         int $timeout = 30
     ) {
         $this->apiKey = $apiKey;
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->baseUrl = rtrim(trim($baseUrl), '/') ?: self::DEFAULT_BASE_URL;
         $this->timeout = $timeout;
     }
 
@@ -59,7 +62,7 @@ class PawPaymentsClient
 
     public function getInvoice(string $orderId): array
     {
-        return $this->request('GET', '/api/v2/invoices/' . urlencode($orderId));
+        return $this->request('GET', '/api/v2/invoices/' . self::segment($orderId));
     }
 
     /**
@@ -76,7 +79,38 @@ class PawPaymentsClient
     /** Resend the merchant webhook for an invoice. */
     public function notifyInvoice(string $orderId): array
     {
-        return $this->request('POST', '/api/v2/invoices/' . urlencode($orderId) . '/notify');
+        return $this->request('POST', '/api/v2/invoices/' . self::segment($orderId) . '/notify');
+    }
+
+    /**
+     * Price an invoice without creating it: for each asset, what the customer
+     * would send, the fees and what your balance would be credited. Takes
+     * `amount` (required), `fiat_currency`, `assets` (array or comma-separated
+     * string), `fee_bearer` and `price_modifier`, as createInvoice() does.
+     */
+    public function quoteInvoice(array $params): array
+    {
+        return $this->request('GET', '/api/v2/invoices/quote' . $this->buildQuery($params));
+    }
+
+    /**
+     * Refund a `high_risk` payment: to the address it came from, or to
+     * `refund_address` when $params names one (that needs a whitelisted IP,
+     * as payouts do).
+     */
+    public function refundInvoice(string $orderId, array $params = []): array
+    {
+        return $this->request('POST', '/api/v2/invoices/' . self::segment($orderId) . '/refund', $params);
+    }
+
+    /**
+     * Sandbox key only: move a sandbox invoice into `status` (`success`,
+     * `partially_paid`, `paid_over`, `expired`, `cancelled`, ...), with an
+     * optional `paid_amount`, `send_webhook` and `notify_url`.
+     */
+    public function simulateInvoice(string $orderId, array $params): array
+    {
+        return $this->request('POST', '/api/v2/invoices/' . self::segment($orderId) . '/simulate', $params);
     }
 
     // ─── Payouts ───────────────────────────────────────────────────────────
@@ -85,11 +119,17 @@ class PawPaymentsClient
      * Create a single payout.
      *
      * Accepts `address`, `amount`, `fiat_currency`, `asset`, optional `ref` and
-     * optional `fee_bearer` (`merchant` | `client`, default `merchant`) to choose
-     * who covers the network fee.
+     * optional `fee_bearer` (`merchant` | `client`): who pays the network fee,
+     * the API's default when omitted
+     * (https://docs.pawpayments.com/payouts#who-pays-fee_bearer).
      *
-     * `x-uniq-id` (UUIDv4) provides idempotency for 2 hours; one is generated
-     * automatically when `$uniqId` is omitted.
+     * $uniqId is sent as `x-uniq-id`, the payout's idempotency key; one is
+     * generated when it is omitted. The same key with the same request
+     * returns the first answer again instead of paying twice, so to retry a
+     * payout whose answer was lost (a timeout), pass your own key and send it
+     * again with that SAME key: a new key is a new payout. The same key with
+     * another request, or while the first is still running, is refused with
+     * 409 `DUPLICATE`; a refused payout (400 `PAYOUT_FAILED`) frees the key.
      */
     public function createPayout(array $params, ?string $uniqId = null): array
     {
@@ -101,7 +141,9 @@ class PawPaymentsClient
     /**
      * Create a batch of up to 200 payouts. Each item accepts the same fields as
      * {@see createPayout()}, including the optional `fee_bearer`. Per-item
-     * failures are reported individually in the response.
+     * failures are reported individually in the response. $uniqId works as
+     * for createPayout(): sending the batch again with the same key never
+     * pays an item twice.
      *
      * @param array<int, array> $items
      */
@@ -114,7 +156,19 @@ class PawPaymentsClient
 
     public function getPayout(string $payoutId): array
     {
-        return $this->request('GET', '/api/v2/payouts/' . urlencode($payoutId));
+        return $this->request('GET', '/api/v2/payouts/' . self::segment($payoutId));
+    }
+
+    /**
+     * Price a payout without creating it: the amount in the asset, the
+     * network fee, what the recipient receives and what your balance is
+     * debited. Takes `asset`, `amount`, `fiat_currency` (required),
+     * `fee_bearer` and `address`, as createPayout() does; needs no
+     * whitelisted IP.
+     */
+    public function quotePayout(array $params): array
+    {
+        return $this->request('GET', '/api/v2/payouts/quote' . $this->buildQuery($params));
     }
 
     /**
@@ -159,7 +213,7 @@ class PawPaymentsClient
 
     public function getPermanentAddress(string $addressId): array
     {
-        return $this->request('GET', '/api/v2/permanent/' . urlencode($addressId));
+        return $this->request('GET', '/api/v2/permanent/' . self::segment($addressId));
     }
 
     public function listPermanentAddresses(array $params = []): array
@@ -169,10 +223,26 @@ class PawPaymentsClient
 
     public function deactivatePermanentAddress(string $addressId): array
     {
-        return $this->request('DELETE', '/api/v2/permanent/' . urlencode($addressId));
+        return $this->request('DELETE', '/api/v2/permanent/' . self::segment($addressId));
     }
 
     // ─── Internals ─────────────────────────────────────────────────────────
+
+    /**
+     * $id as one path segment, so `/`, `..` or `?` stay inside it, encoded as
+     * a path is (rawurlencode: a space is %20, where urlencode's + would be a
+     * literal plus). Dots are not encoded, and cURL resolves a `.` or `..`
+     * segment to another path, so an id made only of those, or an empty one,
+     * is refused before any request.
+     */
+    private static function segment(string $id): string
+    {
+        if ($id === '' || $id === '.' || $id === '..') {
+            throw new \InvalidArgumentException('PawPayments: invalid id ' . json_encode($id));
+        }
+
+        return rawurlencode($id);
+    }
 
     /**
      * Build a query string, joining array values with commas (e.g. `order_ids`,
@@ -262,11 +332,14 @@ class PawPaymentsClient
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT => $this->timeout,
             CURLOPT_CONNECTTIMEOUT => 10,
+            // Never follow a redirect: it would carry the x-api-key header to
+            // whatever host the Location names. A redirect is an error instead.
             CURLOPT_FOLLOWLOCATION => false,
         ]);
 
         if ($method === 'POST') {
-            $json = json_encode($body ?? new \stdClass());
+            // Every body is a JSON object: an empty array would encode as `[]`.
+            $json = json_encode($body ?: new \stdClass());
             curl_setopt($ch, CURLOPT_POST, true);
             curl_setopt($ch, CURLOPT_POSTFIELDS, $json);
             $headers[] = 'Content-Type: application/json';
@@ -287,6 +360,14 @@ class PawPaymentsClient
                 'cURL error: ' . $curlError,
                 'CURL_ERROR',
                 null
+            );
+        }
+
+        if ($httpCode >= 300 && $httpCode < 400) {
+            throw new PawPaymentsApiException(
+                "Unexpected redirect (HTTP {$httpCode})",
+                'UNEXPECTED_REDIRECT',
+                $httpCode
             );
         }
 

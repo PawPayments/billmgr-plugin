@@ -119,9 +119,26 @@ class TopupTest extends TestCase
 
     public function testPermanentAddressDepositIsAcknowledgedWithoutAction(): void
     {
-        $action = $this->act(['status' => 'success', 'permanent_address_id' => 'pa1'], 'somebody_else');
+        $action = $this->act(['status' => 'success', 'permanent_address_id' => 'pa1']);
 
         $this->assertSame([200, 'OK'], $action['respond']);
         $this->assertSame([], $action['logs']);
+    }
+
+    public function testPermanentAddressDepositIsVerifiedFirst(): void
+    {
+        // It was answered 200 before any signature check.
+        $action = $this->act(['status' => 'success', 'permanent_address_id' => 'pa1'], 'somebody_else');
+
+        $this->assertSame([401, 'Invalid signature'], $action['respond']);
+    }
+
+    public function testSignedBodyThatIsNotAJsonObjectIs400(): void
+    {
+        // Was an uncaught parse error.
+        $body = '"po1"';
+        $action = PawPaymentsTopupAction($body, hash_hmac('sha256', $body, 'key_two'), $this->methods());
+
+        $this->assertSame([400, 'Invalid JSON'], $action['respond']);
     }
 }

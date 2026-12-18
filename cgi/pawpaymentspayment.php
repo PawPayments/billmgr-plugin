@@ -4,9 +4,6 @@
 set_include_path(get_include_path() . PATH_SEPARATOR . "/usr/local/mgr5/include/php");
 define('__MODULE__', "pmpawpayments");
 require_once 'pawpayments_util.php';
-require_once __DIR__ . '/../include/php/vendor/pawpayments/sdk/src/Exception/PawPaymentsApiException.php';
-require_once __DIR__ . '/../include/php/vendor/pawpayments/sdk/src/Version.php';
-require_once __DIR__ . '/../include/php/vendor/pawpayments/sdk/src/PawPaymentsClient.php';
 
 echo "Content-Type: text/html; charset=utf-8\n\n";
 
@@ -60,11 +57,20 @@ $amount = (float) $payment->paymethodamount;
 $currency = (string) ($payment->currency[1]->iso ?? 'USD');
 
 $secretKey = $facts['secret_key'];
-$baseUrl = (string) ($payment->paymethod[1]->API_BASE_URL ?? '') ?: 'https://api.pawpayments.com';
+$baseUrl = (string) ($payment->paymethod[1]->API_BASE_URL ?? ''); // empty: the SDK's default
+// An empty setting is an empty SimpleXML element, which is truthy: read it as a string.
 $ttlSetting = trim((string) ($payment->paymethod[1]->DEFAULT_TTL ?? ''));
-$ttl = PawPaymentsInvoiceTtl($ttlSetting);
+$ttl = \PawPayments\Sdk\Invoice::ttl($ttlSetting);
 if ($ttlSetting !== '' && $ttlSetting !== (string) $ttl) {
-    Debug("Payment {$elid}: Invoice TTL setting " . json_encode($ttlSetting) . " used as {$ttl} s (300 to 86400, empty or 0: 3600)");
+    Debug(sprintf(
+        'Payment %s: Invoice TTL setting %s used as %d s (%d to %d, empty or 0: %d)',
+        $elid,
+        json_encode($ttlSetting),
+        $ttl,
+        \PawPayments\Sdk\Invoice::TTL_MIN,
+        \PawPayments\Sdk\Invoice::TTL_MAX,
+        \PawPayments\Sdk\Invoice::TTL_DEFAULT
+    ));
 }
 
 $client = new \PawPayments\Sdk\PawPaymentsClient($secretKey, $baseUrl);

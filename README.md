@@ -36,7 +36,8 @@ the on-chain payment confirms.
   it (credited through another invoice because the client opened the payment
   page twice, cancelled, refunded) is never booked on its own: it is logged as
   an error to credit by hand.
-- Webhooks with `permanent_address_id` are acknowledged (200 OK) with no action.
+- Webhooks with `permanent_address_id` are acknowledged (200 OK) with no action, once the
+  key of one of the PawPayments payment methods verifies them.
 - Currency / network selection happens on the PawPayments paywall — the
   plugin does not need to know about supported assets.
 

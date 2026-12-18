@@ -1,6 +1,6 @@
 #!/bin/sh
-# Release notes of a plugin, from its changelog: CHANGELOG.md ("## X.Y.Z" sections) or, for the WordPress
-# plugin, its readme.txt ("= X.Y.Z =" sections). Each plugin ships a byte-identical copy as
+# Release notes of a component (plugin or SDK), from its changelog: CHANGELOG.md ("## X.Y.Z" sections) or, for
+# the WordPress plugin, its readme.txt ("= X.Y.Z =" sections). Each component ships a byte-identical copy as
 # .github/release-notes.sh: its GitHub workflows take the release text from it, and ci/github-publish.sh
 # refuses a release tag without notes (and a copy that differs from this file).
 #

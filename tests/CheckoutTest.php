@@ -172,16 +172,16 @@ class CheckoutTest extends TestCase
         // an empty setting is an empty SimpleXML element: truthy, read as a string
         $method = simplexml_load_string('<doc><paymethod><DEFAULT_TTL/></paymethod></doc>')->paymethod[0];
         $this->assertTrue((bool) $method->DEFAULT_TTL);
-        $this->assertSame(3600, PawPaymentsInvoiceTtl((string) ($method->DEFAULT_TTL ?? '')));
+        $this->assertSame(3600, \PawPayments\Sdk\Invoice::ttl((string) ($method->DEFAULT_TTL ?? '')));
         foreach (['', ' ', '1h', '-5', '12.5'] as $setting) {
-            $this->assertSame(3600, PawPaymentsInvoiceTtl($setting), $setting);
+            $this->assertSame(3600, \PawPayments\Sdk\Invoice::ttl($setting), $setting);
         }
-        $this->assertSame(7200, PawPaymentsInvoiceTtl(' 7200 '));
+        $this->assertSame(7200, \PawPayments\Sdk\Invoice::ttl(' 7200 '));
         // within the API's bounds, 5 minutes to 24 hours
-        $this->assertSame(3600, PawPaymentsInvoiceTtl('0'));
-        $this->assertSame(3600, PawPaymentsInvoiceTtl('000'));
-        $this->assertSame(300, PawPaymentsInvoiceTtl('60'));
-        $this->assertSame(86400, PawPaymentsInvoiceTtl('999999999'));
+        $this->assertSame(3600, \PawPayments\Sdk\Invoice::ttl('0'));
+        $this->assertSame(3600, \PawPayments\Sdk\Invoice::ttl('000'));
+        $this->assertSame(300, \PawPayments\Sdk\Invoice::ttl('60'));
+        $this->assertSame(86400, \PawPayments\Sdk\Invoice::ttl('999999999'));
     }
 
     public function testFactsCarryTheCallbackHost(): void

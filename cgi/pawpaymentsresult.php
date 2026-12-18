@@ -13,6 +13,11 @@ $target = PawPaymentsResultTarget($rawBody);
 if (isset($target['respond'])) {
     PawPaymentsRespond(...$target['respond']);
 }
+if (isset($target['permanent_address'])) {
+    $action = PawPaymentsPermanentAddressAction($rawBody, $signature, PawPaymentsMethods());
+    PawPaymentsLog($action['logs']);
+    PawPaymentsRespond(...$action['respond']);
+}
 $elid = $target['elid'];
 
 // One checkout or webhook per payment at a time (see PawPaymentsLockPayment).

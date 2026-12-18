@@ -65,8 +65,9 @@ function CgiInput($skip_auth = false) {
 /**
  * Settings of every PawPayments payment method (a provider may have one per
  * currency or project, each with its own key), read from their own paymethod
- * records. Only the legacy top-up callback needs this; checkout webhooks use
- * the key of the payment's own method (payment.info).
+ * records. Only webhooks no payment names need this (legacy top-ups,
+ * permanent-address deposits); checkout webhooks use the key of the payment's
+ * own method (payment.info).
  */
 function PawPaymentsMethods() {
     $methods = [];
@@ -111,7 +112,7 @@ function PawPaymentsRespond($code, $text) {
  */
 function PawPaymentsWebhookRequest() {
     $rawBody = (string) ReadRawPostBody();
-    $signature = (string) ($_SERVER['HTTP_X_PAW_SIGNATURE'] ?? '');
+    $signature = \PawPayments\Sdk\Webhook::requestSignature();
     if (!PawPaymentsLooksLikeWebhook($rawBody, $signature)) {
         PawPaymentsRespond(400, "Not a PawPayments webhook");
     }

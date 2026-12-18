@@ -2,6 +2,12 @@
 
 The section of each version is the text of its GitHub Release.
 
+## 2.2.0 — 2026-12-18
+
+- A permanent-address deposit notification is acknowledged only once the key of one of the PawPayments payment methods verifies its signature: 401 for a wrong signature, 503 while no method has a key. It was acknowledged with 200 before any check.
+- A signed top-up notification whose body is not JSON is answered 400; it was a fatal error.
+- Bundled PHP SDK 2.2.0.
+
 ## 2.1.2 — 2026-12-14
 
 - The payment page opens only for the signed-in client the payment belongs to.

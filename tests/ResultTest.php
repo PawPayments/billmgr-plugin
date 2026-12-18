@@ -61,6 +61,14 @@ class ResultTest extends TestCase
         $this->assertFalse(PawPaymentsLooksLikeWebhook('{}', str_repeat('a', 64) . "\n"));
     }
 
+    public function testASignatureLooksLikeOneExactlyWhenTheSdkSaysSo(): void
+    {
+        // The pre-check is the SDK's format rule, not a copy of it.
+        foreach ([str_repeat('a', 64), str_repeat('F', 64), '', str_repeat('a', 65), ' ' . str_repeat('a', 64), str_repeat('z', 64)] as $signature) {
+            $this->assertSame(\PawPayments\Sdk\Webhook::hasSignatureFormat($signature), PawPaymentsLooksLikeWebhook('{}', $signature), $signature);
+        }
+    }
+
     public function testTargetIsThePaymentNamedInExtra(): void
     {
         $this->assertSame(['elid' => '123'], PawPaymentsResultTarget('{"extra":"123","status":"success"}'));
@@ -81,8 +89,20 @@ class ResultTest extends TestCase
             'no extra' => ['{"status":"success"}', [400, 'Missing payment id']],
             'extra not a number' => ['{"extra":"12a"}', [400, 'Missing payment id']],
             'negative extra' => ['{"extra":"-1"}', [400, 'Missing payment id']],
-            'permanent-address deposit' => ['{"permanent_address_id":"pa1","extra":"123"}', [200, 'OK']],
         ];
+    }
+
+    public function testPermanentAddressDepositIsAcknowledgedOnlyOnceAMethodsKeyVerifiesIt(): void
+    {
+        // No payment names its method, so whichever method's key signed it.
+        $body = '{"permanent_address_id":"pa1","extra":"123","status":"success"}';
+        $methods = [['id' => '1', 'secret_key' => 'other_method_key'], ['id' => '2', 'secret_key' => self::KEY]];
+
+        $this->assertSame(['permanent_address' => true], PawPaymentsResultTarget($body));
+        $this->assertSame([200, 'OK'], PawPaymentsPermanentAddressAction($body, hash_hmac('sha256', $body, self::KEY), $methods)['respond']);
+        // It was answered 200 before any signature check.
+        $this->assertSame([401, 'Invalid signature'], PawPaymentsPermanentAddressAction($body, str_repeat('a', 64), $methods)['respond']);
+        $this->assertSame([503, 'Gateway not configured'], PawPaymentsPermanentAddressAction($body, hash_hmac('sha256', $body, ''), [['id' => '1', 'secret_key' => '']])['respond']);
     }
 
     // ─── payment.info ───────────────────────────────────────────────────────
@@ -144,6 +164,13 @@ class ResultTest extends TestCase
 
         $this->assertSame([401, 'Invalid signature'], $action['respond']);
         $this->assertArrayNotHasKey('setpaid', $action);
+    }
+
+    public function testSignedBodyThatIsNotAJsonObjectIs400(): void
+    {
+        $body = '[{"extra":"123","order_id":"po1","status":"success"}]';
+
+        $this->assertSame([400, 'Invalid JSON'], PawPaymentsResultAction('123', $body, hash_hmac('sha256', $body, self::KEY), $this->payment())['respond']);
     }
 
     public function testMissingOrderIdIs400(): void
